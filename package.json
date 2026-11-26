@@ -1,0 +1,67 @@
+{
+  "name": "local-agy",
+  "version": "0.1.0",
+  "description": "dsh-go native plugin to pick any Antigravity CLI (agy) model, run tasks in-chat, and stream live progress.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "keywords": [
+    "dsh",
+    "dsh-go",
+    "antigravity",
+    "agy",
+    "plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SpicyCarrot-99/dsh-go-plugin-local-agy.git"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "Antigravity",
+      "en": "Antigravity"
+    },
+    "icon": "robot",
+    "wants": [
+      "draft"
+    ],
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "agy-open",
+          "label": {
+            "zh": "agy 干活",
+            "en": "agy task"
+          },
+          "icon": "robot"
+        }
+      ],
+      "panels": [
+        {
+          "id": "agy-panel",
+          "title": {
+            "zh": "Antigravity 模型",
+            "en": "Antigravity"
+          },
+          "icon": "model",
+          "placement": [
+            "session.tab",
+            "features",
+            "chat.panel"
+          ],
+          "presentation": "sheet"
+        }
+      ]
+    }
+  }
+}
