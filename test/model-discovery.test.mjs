@@ -22,7 +22,13 @@ async function lab(t, settings = {}, responses = success()) {
   const oldRead = fs.readFileSync
   t.mock.method(fs,'readFileSync',(file, ...args) => file === state ? JSON.stringify(disk) : oldRead.call(fs,file,...args))
   t.mock.method(fs,'mkdirSync',() => {})
-  t.mock.method(fs,'writeFileSync',(file, bytes) => { assert.equal(file,state); disk = JSON.parse(bytes) })
+  let staged
+  const fakeFd = Symbol('staged settings'), originalOpen = fs.openSync, originalClose = fs.closeSync
+  t.mock.method(fs,'openSync',(file,flags,...rest) => flags === 'wx' && String(file).endsWith('.tmp')
+    ? fakeFd : originalOpen(file,flags,...rest))
+  t.mock.method(fs,'closeSync',fd => { if (fd !== fakeFd) originalClose(fd) })
+  t.mock.method(fs,'writeFileSync',(fd, bytes) => { assert.equal(fd,fakeFd); staged = JSON.parse(bytes) })
+  t.mock.method(fs,'renameSync',(_tmp,file) => { assert.equal(file,state); disk = staged })
   t.after(() => { cp.execFile = oldExec; cp.spawn = oldSpawn; t.mock.restoreAll(); syncBuiltinESMExports() })
   cp.execFile = (exe, args, opts, cb) => {
     const command = args.join(' '); calls.push(command)

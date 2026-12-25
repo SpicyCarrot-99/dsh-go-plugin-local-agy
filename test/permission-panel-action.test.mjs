@@ -13,9 +13,16 @@ test('permission choices are explicit, idempotent and accurately reported', asyn
     return originalRead.call(fs,file,...rest)
   })
   t.mock.method(fs,'mkdirSync',() => {})
-  t.mock.method(fs,'writeFileSync',(_path, bytes) => {
+  let staged
+  const fakeFd = Symbol('staged settings'), originalOpen = fs.openSync, originalClose = fs.closeSync
+  t.mock.method(fs,'openSync',(file,flags,...rest) => flags === 'wx' && String(file).endsWith('.tmp')
+    ? fakeFd : originalOpen(file,flags,...rest))
+  t.mock.method(fs,'closeSync',fd => { if (fd !== fakeFd) originalClose(fd) })
+  t.mock.method(fs,'unlinkSync',() => {})
+  t.mock.method(fs,'renameSync',() => { disk = staged })
+  t.mock.method(fs,'writeFileSync',(_fd, bytes) => {
     if (fail) throw Object.assign(new Error('simulated write failure'), {code:'ENOSPC'})
-    disk = JSON.parse(bytes)
+    staged = JSON.parse(bytes)
   })
   t.mock.method(cp,'execFile',(...a)=>a.at(-1)(new Error('fixture only')))
   t.mock.method(cp,'spawn',(_exe,args)=>{
