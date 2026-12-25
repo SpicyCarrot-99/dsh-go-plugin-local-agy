@@ -44,6 +44,8 @@ test('stop A then start B: queued callbacks from A never overwrite B or kill aga
   const queuedOut = a.stdout.listeners('data')[0], queuedErr = a.stderr.listeners('data')[0]
   const queuedClose = a.listeners('close')[0], queuedError = a.listeners('error')[0]
   a.partial('alpha'); f.stop()
+  assert.match(f.snapshot().status, /stopping/i)
+  a.emit('close', null, 'SIGTERM')
   assert.match(f.snapshot().status, /incomplete/i)
   assert.equal(f.copy().copy, 'alpha')
   const b = f.start('B'); b.partial('beta'); const before = f.snapshot()
@@ -54,9 +56,9 @@ test('stop A then start B: queued callbacks from A never overwrite B or kill aga
   assert.equal(a.stdout.listenerCount('data'),0); assert.equal(a.stderr.listenerCount('data'),0); assert.equal(a.listenerCount('close'),0)
   const after = f.snapshot()
   assert.equal(after.status, before.status); assert.equal(after.preview,'beta'); assert.equal(after.answer,'')
-  assert.deepEqual(a.signals,['SIGTERM']); assert.deepEqual(b.signals,[]); assert.ok(f.timers[0].cleared); assert.equal(f.timers[1].cleared,false)
+  assert.deepEqual(a.signals,['SIGTERM']); assert.deepEqual(b.signals,[]); assert.ok(f.timers[0].cleared); assert.equal(f.timers[2].cleared,false)
   b.result('SUCCESS','B final'); b.emit('close',0); assert.equal(f.snapshot().status,'Done'); assert.equal(f.copy().copy,'B final')
-  assert.ok(f.timers[1].cleared)
+  assert.ok(f.timers[2].cleared)
 })
 
 test('inner step DONE, partial + exit zero without outer result is incomplete', t => {
@@ -95,4 +97,24 @@ test('clean terminal success handles UTF-8 split, no trailing newline and benign
 test('spawn error settles once without destroying buffered partial output', t => {
   const f = fixture(t), p = f.start('spawn error'); p.partial('draft'); p.emit('error',Error('spawn failure')); p.emit('close',-2)
   assert.match(f.snapshot().status,/incomplete/i); assert.match(f.snapshot().caption,/spawn failure/); assert.equal(f.copy().copy,'draft'); assert.ok(f.timers[0].cleared)
+})
+
+test('cancel error or expired grace never unlock without a close', t => {
+  const f=fixture(t), p=f.start('keep lock')
+  p.kill=() => { throw Error('signal not delivered') }
+  f.stop()
+  assert.match(f.snapshot().caption, /not delivered/)
+  p.emit('error', Error('signal failed'))
+  f.timers[1].cb()
+  assert.match(f.snapshot().status, /unconfirmed/i)
+  assert.equal(f.start('blocked'),p)
+  assert.match(f.stop().toast, /unconfirmed/i)
+  p.emit('close',0); assert.notEqual(f.start('new'),p)
+})
+test('synchronous close while signalling settles once and cancels escalation', t => {
+  const f=fixture(t), p=f.start('sync')
+  p.kill=sig=>{ p.signals.push(sig); p.emit('close',null,sig); return true }
+  f.stop(); assert.match(f.snapshot().caption, /stopped/i); assert.ok(f.timers[1].cleared)
+  const b=f.start('next'); f.timers[1].cb()
+  assert.deepEqual(p.signals,['SIGTERM']); assert.deepEqual(b.signals,[])
 })
