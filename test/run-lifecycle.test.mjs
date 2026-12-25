@@ -36,7 +36,9 @@ function fixture(t) {
     panel.actions.run(scope, en)
     return children.at(-1)
   }
-  return {snapshot, start, timers, stop:() => panel.actions.stop(scope,en), copy:() => panel.actions.copyAnswer(scope,en)}
+  const action = (name, locale = 'en') => panel.actions[name](scope,{locale})
+  const view = () => panel.view(scope,en)
+  return {snapshot, start, timers, action, view, stop:() => panel.actions.stop(scope,en), copy:() => panel.actions.copyAnswer(scope,en)}
 }
 
 test('stop A then start B: queued callbacks from A never overwrite B or kill again', t => {
@@ -117,4 +119,57 @@ test('synchronous close while signalling settles once and cancels escalation', t
   f.stop(); assert.match(f.snapshot().caption, /stopped/i); assert.ok(f.timers[1].cleared)
   const b=f.start('next'); f.timers[1].cb()
   assert.deepEqual(p.signals,['SIGTERM']); assert.deepEqual(b.signals,[])
+})
+
+test('short answer retains significant spaces and newlines in copy and insert', t => {
+  const f=fixture(t), p=f.start('indent')
+  const text='    first()\n\nsecond()\n'
+  p.result('SUCCESS',text); p.emit('close',0)
+  assert.equal(f.copy().copy,text)
+  assert.equal(f.action('insertAnswer').insert,text)
+})
+test('long answer can be copied in bounded well-formed parts in order, then restarted', t => {
+  const f=fixture(t), p=f.start('long result')
+  const text='a'.repeat(7999)+'🌱'+'字'.repeat(7997)+'🌵END\n'
+  p.result('SUCCESS',text); p.emit('close',0)
+  assert.ok(!f.snapshot().answer.includes('可取全文'))
+  assert.match(JSON.stringify(f.view()), /copyNextAnswer/)
+  assert.equal(f.action('copyNextAnswer').copy, undefined)
+  const chunks=[f.copy().copy]
+  for (let i=0; i<3; ++i) {
+    const page=f.action('copyNextAnswer')
+    if (page.copy===undefined) break
+    chunks.push(page.copy)
+  }
+  assert.equal(chunks.length,3)
+  assert.ok(chunks.every(chunk=>chunk.length<=8000 && Buffer.from(chunk).toString()===chunk))
+  assert.equal(chunks.join(''),text)
+  assert.equal(f.action('copyNextAnswer').copy,undefined)
+  assert.equal(f.copy().copy,chunks[0])
+  // A new run must not inherit the cursor or allow copying the old answer.
+  const fresh=f.start('next'); assert.equal(f.action('copyNextAnswer').copy,undefined)
+  fresh.result('SUCCESS','new'); fresh.emit('close',0)
+  assert.equal(f.action('copyNextAnswer').copy,undefined)
+  assert.equal(f.copy().copy,'new')
+})
+test('composer cap and preview boundaries do not split astral characters', t => {
+  const f=fixture(t), p=f.start('edge')
+  const text='a'.repeat(1199)+'🌱'+'b'.repeat(798)+'🌱'+'c'.repeat(600)+'🌵'+'d'.repeat(449)
+  p.result('SUCCESS',text); p.emit('close',0)
+  const {insert,toast}=f.action('insertAnswer')
+  assert.equal(insert,text.slice(0,1999)); assert.match(toast,/beginning/)
+  assert.equal(Buffer.from(f.snapshot().answer).toString(),f.snapshot().answer)
+  assert.equal(f.copy().copy,text)
+})
+test('exact cap copies once; unfinished output can be recovered without a fake success', t => {
+  const f=fixture(t)
+  let p=f.start('exact')
+  const exact='x'.repeat(7998)+'🌱'
+  p.result('SUCCESS',exact); p.emit('close',0)
+  assert.deepEqual(f.copy(),{copy:exact,toast:'Copied'})
+  assert.equal(f.action('copyNextAnswer').copy,undefined)
+  p=f.start('partial'); const text='a'.repeat(8000)+'末尾\n'
+  p.partial(text); p.emit('close',1)
+  assert.match(f.snapshot().status,/incomplete/i)
+  assert.equal(f.copy().copy+f.action('copyNextAnswer','zh').copy,text)
 })
