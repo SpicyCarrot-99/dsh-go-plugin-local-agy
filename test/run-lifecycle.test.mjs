@@ -1,0 +1,98 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import cp from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { apply } from '../lib/index.js'
+
+class SimChild extends EventEmitter {
+  stdout = new PassThrough()
+  stderr = new PassThrough()
+  signals = []
+  kill(signal) { this.signals.push(signal); return true }
+  event(evt) { this.stdout.write(JSON.stringify(evt) + '\n') }
+  partial(t) { this.event({event:'step_update',step_update:{step_index:1,step_type:'agent_response',state:'DONE',text_delta:t}}) }
+  result(status, response, error) { this.event({event:'result',result:{status,response,error}}) }
+}
+
+function fixture(t) {
+  const children = [], timers = []
+  t.mock.method(cp, 'spawn', () => { const p = new SimChild(); children.push(p); return p })
+  t.mock.method(cp, 'execFile', (...args) => args.at(-1)(new Error('offline model discovery')))
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  t.mock.method(globalThis, 'setTimeout', (cb) => {
+    const timer = {cb, cleared:false, unref() {}}; timers.push(timer); return timer
+  })
+  t.mock.method(globalThis, 'clearTimeout', timer => { if (timer) timer.cleared = true })
+  let panel
+  const ctx = {inject(_, cb) { cb(this) }, dshGo:{on() {}, panel(_, value) { panel = value }}}
+  apply(ctx)
+  const scope = { sessionId: t.name }, en = {locale:'en'}
+  function snapshot() { let s; const off = panel.data(scope, value => {s=value}, en); off(); return s }
+  function start(prompt) {
+    panel.actions.editQuestion(scope, {...en, value:prompt})
+    panel.actions.run(scope, en)
+    return children.at(-1)
+  }
+  return {snapshot, start, timers, stop:() => panel.actions.stop(scope,en), copy:() => panel.actions.copyAnswer(scope,en)}
+}
+
+test('stop A then start B: queued callbacks from A never overwrite B or kill again', t => {
+  const f = fixture(t), a = f.start('A')
+  const queuedOut = a.stdout.listeners('data')[0], queuedErr = a.stderr.listeners('data')[0]
+  const queuedClose = a.listeners('close')[0], queuedError = a.listeners('error')[0]
+  a.partial('alpha'); f.stop()
+  assert.match(f.snapshot().status, /incomplete/i)
+  assert.equal(f.copy().copy, 'alpha')
+  const b = f.start('B'); b.partial('beta'); const before = f.snapshot()
+  // Simulate output, close, an already-queued old timeout and late error.
+  a.partial('obsolete'); a.stderr.write('error: old\n'); a.result('SUCCESS','A'); a.emit('close',0); f.timers[0].cb(); a.emit('error', Error('old'))
+  queuedOut(Buffer.from('error: stale queued stdout\n')); queuedErr(Buffer.from('error: stale queued stderr\n'))
+  queuedClose(17); queuedError(Error('stale queued error'))
+  assert.equal(a.stdout.listenerCount('data'),0); assert.equal(a.stderr.listenerCount('data'),0); assert.equal(a.listenerCount('close'),0)
+  const after = f.snapshot()
+  assert.equal(after.status, before.status); assert.equal(after.preview,'beta'); assert.equal(after.answer,'')
+  assert.deepEqual(a.signals,['SIGTERM']); assert.deepEqual(b.signals,[]); assert.ok(f.timers[0].cleared); assert.equal(f.timers[1].cleared,false)
+  b.result('SUCCESS','B final'); b.emit('close',0); assert.equal(f.snapshot().status,'Done'); assert.equal(f.copy().copy,'B final')
+  assert.ok(f.timers[1].cleared)
+})
+
+test('inner step DONE, partial + exit zero without outer result is incomplete', t => {
+  const f = fixture(t), p = f.start('partial'); p.partial('half'); p.emit('close',0)
+  assert.match(f.snapshot().status,/incomplete/i); assert.match(f.snapshot().caption,/result/i); assert.equal(f.copy().copy,'half')
+})
+test('outer ERROR and exit 17 retain both diagnosis and partial answer', t => {
+  const f = fixture(t), p = f.start('broken'); p.partial('before failure'); p.result('ERROR','','request failed'); p.emit('close',17)
+  assert.match(f.snapshot().status,/incomplete/i); assert.match(f.snapshot().caption,/17/); assert.match(f.snapshot().caption,/request failed/); assert.equal(f.copy().copy,'before failure')
+})
+test('successful terminal plus nonzero or signal is incomplete', t => {
+  const f = fixture(t)
+  for(const [code,signal] of [[17,null],[null,'SIGTERM']]) {
+    const p=f.start('signal'); p.partial('usef'); p.result('SUCCESS','useful text'); p.emit('close',code,signal)
+    assert.match(f.snapshot().status,/incomplete/i); assert.match(f.snapshot().caption,new RegExp(signal || code)); assert.equal(f.copy().copy,'useful text')
+  }
+})
+test('timeout cannot become done even when child closes with SUCCESS and exit zero', t => {
+  const f = fixture(t), p = f.start('timeout'); p.partial('draft'); f.timers[0].cb()
+  p.result('SUCCESS','late'); p.emit('close',0); assert.deepEqual(p.signals,['SIGTERM'])
+  assert.match(f.snapshot().status,/incomplete/i); assert.match(f.snapshot().caption,/timed out/i); assert.equal(f.copy().copy,'draft'); assert.ok(f.timers[0].cleared)
+})
+test('sticky explicit protocol errors and malformed final status fail closed', t => {
+  const f = fixture(t)
+  for(const error of [p=>p.result('ERROR','','broken'), p=>p.stderr.write('AGY_ERROR: broken\n'), p=>p.stdout.write('error: broken\n'), p=>p.result('UNKNOWN','partial')]) {
+    const p = f.start('error + result'); p.partial('saved'); error(p); p.result('SUCCESS','not trustworthy'); p.emit('close',0)
+    assert.match(f.snapshot().status,/incomplete/i); assert.equal(f.copy().copy,'saved')
+  }
+})
+test('clean terminal success handles UTF-8 split, no trailing newline and benign diagnostics', t => {
+  const f = fixture(t), p = f.start('success'); p.stderr.write('Loading extensions…\n'); p.partial('草')
+  const line = Buffer.from(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'丙字营'}}))
+  const at = line.indexOf(Buffer.from('丙'))+1; p.stdout.write(line.subarray(0,at)); p.stdout.write(line.subarray(at)); p.emit('close',0)
+  assert.equal(f.snapshot().status,'Done'); assert.equal(f.copy().copy,'丙字营'); assert.ok(f.timers[0].cleared)
+})
+test('spawn error settles once without destroying buffered partial output', t => {
+  const f = fixture(t), p = f.start('spawn error'); p.partial('draft'); p.emit('error',Error('spawn failure')); p.emit('close',-2)
+  assert.match(f.snapshot().status,/incomplete/i); assert.match(f.snapshot().caption,/spawn failure/); assert.equal(f.copy().copy,'draft'); assert.ok(f.timers[0].cleared)
+})
